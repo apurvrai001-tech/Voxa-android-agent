@@ -143,8 +143,8 @@ object VoxaBackendClient {
                 if (config.apiToken.isNotBlank()) setRequestProperty("X-Voxa-Token", config.apiToken.trim())
                 instanceFollowRedirects = false
                 doOutput = true
-                connectTimeout = 2000
-                readTimeout = 12000
+                connectTimeout = 3000
+                readTimeout = 25000
             }
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode

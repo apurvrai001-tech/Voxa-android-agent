@@ -88,16 +88,24 @@ object AgentCommands {
 
     private fun arg(s: String) = s.trim().trim { it in quotes }.trim()
 
+    private val conversationalPrefix = Regex("^(?:please|can you|could you|would you|hey voxa|ok voxa|voxa)\\s+", RegexOption.IGNORE_CASE)
+    private val googleSearchNatural = Regex("""(?:^|\b)(?:google\s+search|search\s+(?:on\s+)?google|search\s+the\s+web|look\s+up|google)(?:\s+for\s+me)?(?:\s+to\s+find|\s+for|\s+about)?\s+(.+)$""", RegexOption.IGNORE_CASE)
+
     private fun clause(c: String): AgentStep? {
-        val l = c.lowercase()
-        fun after(vararg verbs: String): String? = verbs.firstNotNullOfOrNull { v -> if (l.startsWith("$v ")) arg(c.substring(v.length)) else null }?.takeIf { it.isNotEmpty() }
-        alarm.find(c.trim())?.let { m ->
+        val trimmed = c.trim().replace(conversationalPrefix, "").trim()
+        val l = trimmed.lowercase()
+        fun after(vararg verbs: String): String? = verbs.firstNotNullOfOrNull { v -> if (l.startsWith("$v ")) arg(trimmed.substring(v.length)) else null }?.takeIf { it.isNotEmpty() }
+        alarm.find(trimmed)?.let { m ->
             var h = m.groupValues[1].toInt(); val min = m.groupValues[2].toIntOrNull() ?: 0
             when (m.groupValues[3].lowercase()) { "pm" -> if (h < 12) h += 12; "am" -> if (h == 12) h = 0 }
             return if (h in 0..23 && min in 0..59) AgentStep.SetAlarm(h, min) else null
         }
-        timer.find(c.trim())?.let { m -> return m.groupValues[1].toInt().takeIf { it in 1..600 }?.let { AgentStep.SetTimer(it * 60) } }
-        call.find(c.trim())?.let { m -> return AgentStep.Call(arg(m.groupValues[1])) }
+        timer.find(trimmed)?.let { m -> return m.groupValues[1].toInt().takeIf { it in 1..600 }?.let { AgentStep.SetTimer(it * 60) } }
+        call.find(trimmed)?.let { m -> return AgentStep.Call(arg(m.groupValues[1])) }
+        googleSearchNatural.find(trimmed)?.let { m ->
+            val query = arg(m.groupValues[1])
+            if (query.isNotEmpty()) return AgentStep.WebSearch(query)
+        }
         return when {
             l in setOf("back", "go back", "press back") -> AgentStep.Back
             l in setOf("go home", "home", "go to home screen", "go to the home screen") -> AgentStep.Home

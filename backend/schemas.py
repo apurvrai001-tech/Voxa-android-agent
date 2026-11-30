@@ -211,3 +211,7 @@ class RefineRequest(BaseModel):
     model: str = Field(default="auto", max_length=128)
     preferences: UserPreferences = Field(default_factory=UserPreferences)
     userContext: Optional[UserContext] = None
+
+
+class TtsRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=500)

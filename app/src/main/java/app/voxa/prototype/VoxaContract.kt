@@ -169,6 +169,7 @@ data class AssistantUiState(
     val cardExpanded: Boolean = true,
     val orbVisualActive: Boolean = false,
     val activationReplayToken: Int = 0,
+    val replyId: Long = 0L,
     /** Short receipt for the last in-place refinement, e.g. "Shortened to 2 steps". */
     val notice: String? = null
 )
@@ -179,7 +180,7 @@ data class VoxaPreferences(
     val focusMinutes: Int = 20,
     val draftTone: DraftTone = DraftTone.WARM,
     val personalizeFromApps: Boolean = true,
-    val wakeWordEnabled: Boolean = false
+    val wakeWordEnabled: Boolean = true
 )
 
 sealed interface UserAction {

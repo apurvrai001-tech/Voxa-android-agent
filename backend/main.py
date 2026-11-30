@@ -2,16 +2,19 @@ from collections import defaultdict, deque
 import hmac
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 from typing import Deque, Dict
 import uuid
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
-from providers import MultiModelOrchestrator
-from schemas import AskRequest, AskResponse, RefineRequest
+from providers import MultiModelOrchestrator, _sanitize_text
+from schemas import AskRequest, AskResponse, RefineRequest, TtsRequest
 
 MAX_BODY_BYTES = 32 * 1024
 _DEFAULT_CORS = "http://localhost,http://127.0.0.1,http://10.0.2.2"
@@ -128,6 +131,36 @@ async def ask(req: AskRequest):
 @app.post("/v1/refine", response_model=AskResponse, dependencies=[Depends(require_api_token)])
 async def refine(req: RefineRequest):
     return await orchestrator.refine(req)
+
+
+@app.post("/v1/tts", dependencies=[Depends(require_api_token)])
+def tts_synthesize(req: TtsRequest):
+    if not shutil.which("say"):
+        raise HTTPException(status_code=501, detail="Local TTS synthesizer unavailable on this host")
+    safe_text = _sanitize_text(req.text, 500).strip()
+    if not safe_text:
+        raise HTTPException(status_code=422, detail="Empty text")
+    fd, tmp_path = tempfile.mkstemp(prefix="voxa_tts_", suffix=".wav")
+    os.close(fd)
+    voice = os.getenv("VOXA_TTS_VOICE", "Samantha").strip() or "Samantha"
+    rate = os.getenv("VOXA_TTS_RATE", "172").strip() or "172"
+    try:
+        subprocess.run(
+            ["say", "-v", voice, "-r", rate, "-o", tmp_path, "--data-format=LEI16@22050", "--", safe_text],
+            check=True,
+            timeout=10,
+            shell=False,
+        )
+        with open(tmp_path, "rb") as f:
+            wav_bytes = f.read()
+        return Response(content=wav_bytes, media_type="audio/wav")
+    except Exception:
+        raise HTTPException(status_code=500, detail="TTS synthesis failed")
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 @app.post("/v1/stt", dependencies=[Depends(require_api_token)])

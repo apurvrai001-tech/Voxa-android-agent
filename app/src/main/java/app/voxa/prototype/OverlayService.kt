@@ -38,6 +38,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * User-started mock overlay service; it does not capture audio, read screen pixels,
@@ -63,6 +64,7 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var engine: MockAssistantEngine
     private lateinit var tracker: GameTracker
+    private lateinit var speechCoordinator: SpeechPlaybackCoordinator
     private fun act(a: UserAction) { tracker.onAction(a, engine.state.value); engine.dispatch(a) }
 
     private var view: ComposeView? = null
@@ -80,7 +82,18 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
         val prefsStore = VoxaPrefsStore(sp)
         val prefs = prefsStore.load()
         val userCtx = VoxaPersonalization.fromDevice(this, ConnectionsStore(sp), prefs, prefsStore.lastKind)
-        engine = MockAssistantEngine(serviceScope, prefs, prefsStore.loadBackend(), userCtx, onDismissRequested = { stopSelf() })
+        val speechPlayer = FallbackSpeechPlayer(
+            AndroidTtsPlayer(applicationContext),
+            BackendTtsPlayer(applicationContext) { prefsStore.loadBackend() }
+        )
+        speechCoordinator = SpeechPlaybackCoordinator(speechPlayer)
+        engine = MockAssistantEngine(serviceScope, prefs, prefsStore.loadBackend(), userCtx, onDismissRequested = {
+            speechCoordinator.onOverlayClosed()
+            stopSelf()
+        })
+        serviceScope.launch {
+            engine.state.collect { speechCoordinator.onStateChanged(it) }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -310,6 +323,7 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
 
     override fun onDestroy() {
         serviceScope.cancel()
+        if (::speechCoordinator.isInitialized) speechCoordinator.shutdown()
         removeActivation()
         removeCue()
         view?.let {

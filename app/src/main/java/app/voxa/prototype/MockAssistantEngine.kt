@@ -27,6 +27,7 @@ class MockAssistantEngine(
     private var transitionJob: Job? = null
     private var timerJob: Job? = null
     private var livePayload: ResponsePayload? = null
+    private val replySeq = java.util.concurrent.atomic.AtomicLong(0L)
 
     // Per-kind session state. Reset when that kind is asked for again.
     private var answerDetailed = false
@@ -120,6 +121,7 @@ class MockAssistantEngine(
             }
             UserAction.TriggerSimulatedFallback -> {
                 transitionJob?.cancel()
+                val nextReplyId = replySeq.incrementAndGet()
                 _state.update {
                     it.copy(phase = AssistantPhase.Fallback(FallbackTextPayload(
                         title = "Plain answer",
@@ -127,7 +129,7 @@ class MockAssistantEngine(
                         meta = ResponseMeta(Confidence.MEDIUM, ActionRisk.NONE, "Text only · the interactive view isn’t available"),
                         body = "Pick the one task that matters most, silence notifications, and give it 20 minutes before checking anything else.",
                         recoveryLabel = "Show interactive view"
-                    )), orbVisualActive = false)
+                    )), replyId = nextReplyId, orbVisualActive = false)
                 }
             }
             UserAction.Recover -> { val s = _state.value; ask(UserAction.Ask(s.kind, s.request.ifBlank { s.kind.sampleUtterance }, withActivation = false)) }
@@ -164,7 +166,8 @@ class MockAssistantEngine(
             val payload = build(action.kind)
             _state.update { it.copy(kind = payload.kind, phase = AssistantPhase.Speaking(payload.spokenSummary, payload)) }
             delay(500)
-            _state.update { it.copy(kind = payload.kind, phase = AssistantPhase.Presenting(build(payload.kind)), orbVisualActive = false) }
+            val nextReplyId = replySeq.incrementAndGet()
+            _state.update { it.copy(kind = payload.kind, phase = AssistantPhase.Presenting(build(payload.kind)), replyId = nextReplyId, orbVisualActive = false) }
         }
     }
 

@@ -373,11 +373,12 @@ class OllamaAdapter:
             pass
         return []
 
-    async def generate(self, model: str, user_prompt: str, timeout_s: float = 18.0) -> PayloadUnion:
+    async def generate(self, model: str, user_prompt: str, timeout_s: float = 22.0) -> PayloadUnion:
         payload = {
             "model": model,
             "stream": False,
             "format": "json",
+            "keep_alive": "10m",
             "options": {"temperature": 0.2},
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},

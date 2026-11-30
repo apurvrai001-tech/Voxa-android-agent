@@ -86,7 +86,8 @@ class VoxaVoiceInput(
         hasSpoken = false
         activeSession = true
         onListeningChanged(true)
-        scheduleSilenceTimeout(initialGapMs)
+        // Give recognizer up to 8s to become ready; full 5s start-gap timer begins in onReadyForSpeech.
+        scheduleSilenceTimeout(initialGapMs + 3_000L)
         startRecognizerPass()
     }
 
@@ -102,7 +103,9 @@ class VoxaVoiceInput(
         recognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                if (activeSession) onListeningChanged(true)
+                if (!activeSession) return
+                onListeningChanged(true)
+                if (!hasSpoken) scheduleSilenceTimeout(initialGapMs)
             }
 
             override fun onBeginningOfSpeech() {
@@ -152,14 +155,18 @@ class VoxaVoiceInput(
 
             override fun onError(error: Int) {
                 if (!activeSession) return
-                if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == SpeechRecognizer.ERROR_AUDIO) {
+                if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                    error == SpeechRecognizer.ERROR_AUDIO ||
+                    error == SpeechRecognizer.ERROR_NETWORK ||
+                    error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                ) {
                     stopInternal()
-                    onError(
-                        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS)
-                            "Microphone permission is required."
-                        else
-                            "Microphone audio error."
-                    )
+                    val msg = when (error) {
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required."
+                        SpeechRecognizer.ERROR_AUDIO -> "Microphone audio error."
+                        else -> "Speech service network error."
+                    }
+                    onError(msg)
                     return
                 }
                 // For NO_MATCH / SPEECH_TIMEOUT / CLIENT, keep honoring the 5s start or 6s mid-sentence window.

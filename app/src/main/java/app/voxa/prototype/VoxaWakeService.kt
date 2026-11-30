@@ -9,27 +9,53 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Log
 import androidx.core.content.ContextCompat
 import java.util.Locale
+import kotlin.math.sqrt
 
 /**
- * Background foreground service listening for "Hey Voxa" anywhere on the device.
- * Once triggered, hands off to [VoxaVoiceInput] with a 5s start-of-speech gap and
- * 6s mid-sentence pause window, then launches [OverlayService] (or [MainActivity]).
+ * Background foreground service that stays idle on a silent AudioRecord VAD gate
+ * (no constant SpeechRecognizer on/off lag), opening SpeechRecognizer only when speech
+ * is detected to match "Hey Voxa", then handing off to [VoxaVoiceInput] (5s gap / 6s pause).
  */
 class VoxaWakeService : Service() {
     companion object {
+        private const val TAG = "VoxaWake"
         const val CHANNEL_ID = "voxa_wake_channel"
         const val NOTIF_ID = 18
+        private const val SAMPLE_RATE = 16_000
+        private const val VAD_RMS_THRESHOLD = 250.0
+        private const val VAD_CONSECUTIVE_FRAMES = 2
+
+        @Volatile
+        private var instance: VoxaWakeService? = null
+
+        @Volatile
+        private var foregroundBusy: Boolean = false
+
+        fun setForegroundMicBusy(context: Context, busy: Boolean, wakeEnabled: Boolean) {
+            foregroundBusy = busy
+            val svc = instance
+            if (busy) {
+                svc?.pausePassiveWake()
+            } else if (wakeEnabled) {
+                if (svc != null) svc.resumePassiveWake() else start(context)
+            }
+        }
 
         fun start(context: Context) {
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
@@ -45,22 +71,39 @@ class VoxaWakeService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var wakeRecognizer: SpeechRecognizer? = null
     private var commandCapture: VoxaVoiceInput? = null
-    private var running = false
-    private var capturingCommand = false
+    @Volatile private var running = false
+    @Volatile private var capturingCommand = false
+    @Volatile private var vadRunning = false
+    private var vadThread: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        instance = this
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForegroundWakeNotification("Listening for “Hey Voxa”")
+        startForegroundWakeNotification("Ready · say “Hey Voxa”")
         if (!running) {
             running = true
-            startPassiveWakePass()
+            Log.i(TAG, "Wake service started")
+            if (!foregroundBusy) runSingleWakeRecognitionPass()
         }
         return START_STICKY
+    }
+
+    internal fun pausePassiveWake() {
+        stopVadMonitor()
+        handler.removeCallbacksAndMessages(null)
+        runCatching { wakeRecognizer?.destroy() }
+        wakeRecognizer = null
+    }
+
+    internal fun resumePassiveWake() {
+        if (running && !capturingCommand && !foregroundBusy) {
+            handler.postDelayed({ runSingleWakeRecognitionPass() }, 300)
+        }
     }
 
     private fun startForegroundWakeNotification(statusText: String) {
@@ -81,8 +124,76 @@ class VoxaWakeService : Service() {
         }
     }
 
-    private fun startPassiveWakePass() {
-        if (!running || capturingCommand) return
+    private fun startSilentVadMonitor() {
+        if (!running || capturingCommand || foregroundBusy || vadRunning) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+
+        vadRunning = true
+        vadThread = Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(SAMPLE_RATE / 5 * 2)
+
+            val recorder = runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf
+                )
+            }.getOrNull()
+
+            if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { recorder?.release() }
+                vadRunning = false
+                return@Thread
+            }
+
+            val frame = ShortArray(SAMPLE_RATE / 10) // 100ms frames
+            var hotFrames = 0
+            try {
+                recorder.startRecording()
+                while (vadRunning && running && !capturingCommand && !foregroundBusy) {
+                    val read = recorder.read(frame, 0, frame.size)
+                    if (read <= 0) continue
+                    var sumSq = 0.0
+                    for (i in 0 until read) {
+                        val s = frame[i].toDouble()
+                        sumSq += s * s
+                    }
+                    val rms = sqrt(sumSq / read)
+                    if (rms >= VAD_RMS_THRESHOLD) {
+                        hotFrames++
+                        if (hotFrames >= VAD_CONSECUTIVE_FRAMES) {
+                            vadRunning = false
+                            Log.i(TAG, "VAD speech detected (rms=${rms.toInt()}); checking wake word")
+                            handler.post { runSingleWakeRecognitionPass() }
+                            break
+                        }
+                    } else {
+                        hotFrames = 0
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+                vadRunning = false
+            }
+        }, "VoxaVadMonitor").apply { start() }
+    }
+
+    private fun stopVadMonitor() {
+        vadRunning = false
+        vadThread = null
+    }
+
+    private fun runSingleWakeRecognitionPass() {
+        if (!running || capturingCommand || foregroundBusy) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             stopSelf()
             return
@@ -112,7 +223,7 @@ class VoxaWakeService : Service() {
                 if (hit.matched) {
                     onWakeTriggered(hit.inlineCommand)
                 } else {
-                    scheduleNextWakePass(180)
+                    returnToVad()
                 }
             }
 
@@ -121,7 +232,7 @@ class VoxaWakeService : Service() {
                     stopSelf()
                     return
                 }
-                scheduleNextWakePass(if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 600 else 250)
+                returnToVad()
             }
         })
 
@@ -134,21 +245,27 @@ class VoxaWakeService : Service() {
         sr.startListening(intent)
     }
 
-    private fun scheduleNextWakePass(delayMs: Long) {
-        if (!running || capturingCommand) return
-        handler.postDelayed({ startPassiveWakePass() }, delayMs)
+    private fun returnToVad() {
+        runCatching { wakeRecognizer?.destroy() }
+        wakeRecognizer = null
+        if (running && !capturingCommand && !foregroundBusy) {
+            // Calm 1.2s cooldown avoids rapid mic-on/off thrashing while keeping "Hey Voxa" responsive.
+            handler.postDelayed({ runSingleWakeRecognitionPass() }, 1200)
+        }
     }
 
     private fun onWakeTriggered(inlineCommand: String) {
         if (capturingCommand) return
         capturingCommand = true
+        Log.i(TAG, "Wake word matched (inline=${inlineCommand.isNotBlank()})")
+        stopVadMonitor()
         runCatching { wakeRecognizer?.destroy() }
         wakeRecognizer = null
 
         if (inlineCommand.isNotBlank()) {
             dispatchCommand(inlineCommand)
             capturingCommand = false
-            scheduleNextWakePass(800)
+            handler.postDelayed({ runSingleWakeRecognitionPass() }, 1200)
             return
         }
 
@@ -159,14 +276,14 @@ class VoxaWakeService : Service() {
             onPartial = { partial -> startForegroundWakeNotification("Heard: “$partial”") },
             onResult = { spoken ->
                 capturingCommand = false
-                startForegroundWakeNotification("Listening for “Hey Voxa”")
+                startForegroundWakeNotification("Ready · say “Hey Voxa”")
                 dispatchCommand(spoken)
-                scheduleNextWakePass(900)
+                handler.postDelayed({ runSingleWakeRecognitionPass() }, 1200)
             },
             onError = {
                 capturingCommand = false
-                startForegroundWakeNotification("Listening for “Hey Voxa”")
-                scheduleNextWakePass(400)
+                startForegroundWakeNotification("Ready · say “Hey Voxa”")
+                handler.postDelayed({ runSingleWakeRecognitionPass() }, 1200)
             },
             onListeningChanged = {},
             initialGapMs = WakeWordMatcher.INITIAL_START_GAP_MS,
@@ -196,8 +313,10 @@ class VoxaWakeService : Service() {
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         running = false
         capturingCommand = false
+        stopVadMonitor()
         handler.removeCallbacksAndMessages(null)
         runCatching { wakeRecognizer?.destroy() }
         wakeRecognizer = null

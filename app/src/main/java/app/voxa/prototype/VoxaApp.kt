@@ -33,6 +33,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,24 +59,46 @@ import java.util.Calendar
 class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_VOICE_UTTERANCE = "voice_utterance"
+        private const val STATE_LAST_SPOKEN_REPLY_ID = "last_spoken_reply_id"
     }
 
     private val overlayAllowed = mutableStateOf(false)
     private val controlOn = mutableStateOf(false)
     private val pendingVoiceUtterance = mutableStateOf<String?>(null)
+    private val activityScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate
+    )
+    private lateinit var engine: MockAssistantEngine
+    private lateinit var speechCoordinator: SpeechPlaybackCoordinator
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // The page is white, so system bar icons are dark.
         enableEdgeToEdge(SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT), SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT))
         super.onCreate(savedInstanceState)
+        val sp = getSharedPreferences("voxa_demo_preferences", Context.MODE_PRIVATE)
+        val prefsStore = VoxaPrefsStore(sp)
+        val prefs = prefsStore.load()
+        val userCtx = VoxaPersonalization.fromDevice(this, ConnectionsStore(sp), prefs, prefsStore.lastKind)
+        val lastSpokenId = savedInstanceState?.getLong(STATE_LAST_SPOKEN_REPLY_ID, 0L) ?: 0L
+        val speechPlayer = FallbackSpeechPlayer(
+            AndroidTtsPlayer(applicationContext),
+            BackendTtsPlayer(applicationContext) { prefsStore.loadBackend() }
+        )
+        speechCoordinator = SpeechPlaybackCoordinator(speechPlayer, lastSpokenId)
+        engine = MockAssistantEngine(activityScope, prefs, prefsStore.loadBackend(), userCtx)
+        activityScope.launch {
+            engine.state.collect { speechCoordinator.onStateChanged(it) }
+        }
         pendingVoiceUtterance.value = intent?.getStringExtra(EXTRA_VOICE_UTTERANCE)
         setContent {
             VoxaTheme {
                 VoxaApp(
+                    engine,
                     overlayAllowed.value,
                     controlOn.value,
                     pendingVoiceUtterance.value,
                     { pendingVoiceUtterance.value = null },
+                    { line -> speechCoordinator.onCompletedReply(System.currentTimeMillis(), line) },
                     ::openOverlaySettings,
                     ::openControlSettings,
                     ::launchOverlay,
@@ -83,6 +106,19 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::speechCoordinator.isInitialized) {
+            outState.putLong(STATE_LAST_SPOKEN_REPLY_ID, speechCoordinator.lastRequestedReplyId)
+        }
+    }
+
+    override fun onDestroy() {
+        if (::speechCoordinator.isInitialized) speechCoordinator.shutdown()
+        activityScope.cancel()
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -123,7 +159,7 @@ class VoxaPrefsStore(private val sp: SharedPreferences) {
         focusMinutes = sp.getInt("focus_minutes", 20),
         draftTone = DraftTone.entries.firstOrNull { it.name == sp.getString("draft_tone", null) } ?: DraftTone.WARM,
         personalizeFromApps = sp.getBoolean("personalize_from_apps", true),
-        wakeWordEnabled = sp.getBoolean("wake_word_enabled", false)
+        wakeWordEnabled = sp.getBoolean("wake_word_enabled", true)
     )
     fun save(p: VoxaPreferences) = sp.edit()
         .putString("answer_style", if (p.detailedAnswers) "DETAILED" else "CONCISE")
@@ -169,8 +205,10 @@ private enum class Screen { Onboarding, Home, Settings, Connections, Trophies }
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VoxaApp(
+    engine: MockAssistantEngine,
     overlayAllowed: Boolean, controlOn: Boolean,
     pendingVoiceUtterance: String?, onConsumeVoiceUtterance: () -> Unit,
+    onSpeakIntro: (String) -> Unit,
     openOverlaySettings: () -> Unit, openControlSettings: () -> Unit,
     launchOverlay: (ResponseKind) -> Unit, launchTask: (String) -> Unit
 ) {
@@ -178,7 +216,6 @@ private fun VoxaApp(
     val sharedPrefs = remember { context.getSharedPreferences("voxa_demo_preferences", Context.MODE_PRIVATE) }
     val store = remember { VoxaPrefsStore(sharedPrefs) }
     val connectionsStore = remember { ConnectionsStore(sharedPrefs) }
-    val scope = rememberCoroutineScope()
     var prefs by remember { mutableStateOf(store.load()) }
     var backend by remember { mutableStateOf(store.loadBackend()) }
     var screen by rememberSaveable { mutableStateOf(if (store.onboarded) Screen.Home else Screen.Onboarding) }
@@ -186,7 +223,6 @@ private fun VoxaApp(
     val personalization = remember(prefs, stored, screen, controlOn) {
         VoxaPersonalization.fromDevice(context, connectionsStore, prefs, store.lastKind)
     }
-    val engine = remember { MockAssistantEngine(scope, prefs, backend, personalization) }
     LaunchedEffect(personalization) { engine.userContext = personalization }
     val state by engine.state.collectAsState()
     var speakSheet by remember { mutableStateOf(false) }
@@ -198,9 +234,6 @@ private fun VoxaApp(
     var voiceListening by remember { mutableStateOf(false) }
     var voicePartial by remember { mutableStateOf("") }
     var voiceError by remember { mutableStateOf<String?>(null) }
-    var lastAskedByVoice by remember { mutableStateOf(false) }
-    val speaker = remember { VoxaSpeaker(context) }
-    DisposableEffect(Unit) { onDispose { speaker.shutdown() } }
     // The overlay can earn XP too; pick that up whenever Voxa comes back to the front.
     val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle) {
@@ -209,11 +242,6 @@ private fun VoxaApp(
     }
     LaunchedEffect(state) {
         tracker.onState(state)
-        val presenting = state.phase as? AssistantPhase.Presenting
-        if (presenting != null && lastAskedByVoice) {
-            lastAskedByVoice = false
-            speaker.speak(presenting.payload.spokenSummary)
-        }
     }
     fun act(a: UserAction) { tracker.onAction(a, state); engine.dispatch(a) }
     var stageOpen by rememberSaveable { mutableStateOf(false) }
@@ -242,7 +270,7 @@ private fun VoxaApp(
         }
     }
     var pendingWakeStart by remember { mutableStateOf(false) }
-    fun home() { speaker.stop(); engine.dispatch(UserAction.DismissOverlay); stageOpen = false; screen = Screen.Home }
+    fun home() { engine.dispatch(UserAction.DismissOverlay); stageOpen = false; screen = Screen.Home }
     val voiceInput = remember {
         VoxaVoiceInput(
             context = context,
@@ -251,14 +279,18 @@ private fun VoxaApp(
                 voiceListening = false
                 voicePartial = ""
                 voiceError = null
-                lastAskedByVoice = true
+                VoxaWakeService.setForegroundMicBusy(context, false, prefs.wakeWordEnabled)
                 askTyped(spoken)
             },
             onError = { err ->
                 voiceListening = false
                 voiceError = err
+                VoxaWakeService.setForegroundMicBusy(context, false, prefs.wakeWordEnabled)
             },
-            onListeningChanged = { voiceListening = it }
+            onListeningChanged = { listening ->
+                voiceListening = listening
+                if (!listening) VoxaWakeService.setForegroundMicBusy(context, false, prefs.wakeWordEnabled)
+            }
         )
     }
     DisposableEffect(Unit) { onDispose { voiceInput.destroy() } }
@@ -300,6 +332,7 @@ private fun VoxaApp(
         if (granted) {
             voiceError = null
             voicePartial = ""
+            VoxaWakeService.setForegroundMicBusy(context, true, prefs.wakeWordEnabled)
             voiceInput.start()
         } else {
             micPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
@@ -320,6 +353,7 @@ private fun VoxaApp(
     Box(Modifier.fillMaxSize().background(if (darkGround) Color(0xFF03040A) else Vx.Abyss)) {
         when {
             screen == Screen.Onboarding -> Onboarding(
+                onSpeakIntro = onSpeakIntro,
                 onTry = { store.setOnboarded(true); ask(ResponseKind.PLAN, ResponseKind.PLAN.sampleUtterance) },
                 onLook = { store.setOnboarded(true); screen = Screen.Home }
             )
@@ -417,41 +451,152 @@ private fun VoxaApp(
     }
 }
 
-// ---------------- Onboarding: the drop, then one useful thing ----------------
+private data class OnboardingSlide(
+    val badge: String,
+    val title: String,
+    val spokenIntro: String,
+    val bullets: List<Pair<String, String>>
+)
+
+private val ONBOARDING_SLIDES = listOf(
+    OnboardingSlide(
+        badge = "1 of 4 · Meet Voxa",
+        title = "Hi, I’m Voxa.",
+        spokenIntro = "Hi, I'm Voxa, your voice-first Android assistant. Instead of plain chat bubbles, I shape every reply into the exact tool you need.",
+        bullets = listOf(
+            "Voice-first & calm" to "Say “Hey Voxa” anywhere or type — I wait 5s for you to start and 6s if you pause mid-sentence.",
+            "Spoken & visual replies" to "I speak the short summary aloud while showing the full interactive view on screen."
+        )
+    ),
+    OnboardingSlide(
+        badge = "2 of 4 · Smart Views",
+        title = "Every answer fits the job.",
+        spokenIntro = "Plans arrive as checkable lists, replies as editable drafts, and decisions side by side.",
+        bullets = listOf(
+            "Plans & Focus Timers" to "Check off steps, add your own, or launch a distraction-free countdown.",
+            "Drafts & Comparisons" to "Switch message tones (Warm, Brief, Formal) or rank options by Fastest, Cheapest, or Least Effort."
+        )
+    ),
+    OnboardingSlide(
+        badge = "3 of 4 · Real Actions & Privacy",
+        title = "Your apps, your permission.",
+        spokenIntro = "Connect only the apps you want. I personalize suggestions for you and ask before every on-screen tap.",
+        bullets = listOf(
+            "On-device app control" to "Open apps, search Google, text, email, or set alarms — one Allow tap per step.",
+            "Strict privacy guardrails" to "I never read password fields or unconnected apps, and Preferences lets you reset anytime."
+        )
+    ),
+    OnboardingSlide(
+        badge = "4 of 4 · Progress",
+        title = "Dive from Droplet to Abyss.",
+        spokenIntro = "Every completed plan, focus block, and task earns XP, streaks, and badges. Ready for your first quest?",
+        bullets = listOf(
+            "9 Water Levels & 13 Badges" to "Earn XP for real tasks you finish, build daily streaks, and clear rotating quests.",
+            "You’re ready" to "Start your first quest below, or explore the Home stage at your own pace."
+        )
+    )
+)
+
+// ---------------- Onboarding: 4-step self-introduction & capabilities ----------------
 @Composable
-private fun Onboarding(onTry: () -> Unit, onLook: () -> Unit) {
+private fun Onboarding(onSpeakIntro: (String) -> Unit, onTry: () -> Unit, onLook: () -> Unit) {
     val motion = remember { motionEnabled() }
     var revealed by remember { mutableStateOf(!motion) }
-    LaunchedEffect(Unit) { if (motion) { delay(1500); revealed = true } }
-    val a by animateFloatAsState(if (revealed) 1f else 0f, tween(if (motion) 500 else 0), label = "reveal")
+    LaunchedEffect(Unit) { if (motion) { delay(900); revealed = true } }
+    val a by animateFloatAsState(if (revealed) 1f else 0f, tween(if (motion) 450 else 0), label = "reveal")
     var replay by remember { mutableIntStateOf(0) }
+    var step by rememberSaveable { mutableIntStateOf(0) }
+    val slide = ONBOARDING_SLIDES[step]
+
+    LaunchedEffect(step) {
+        onSpeakIntro(slide.spokenIntro)
+    }
+
     Column(Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
         Spacer(Modifier.height(8.dp))
-        MediaTile(Modifier.height(340.dp)) {
+        MediaTile(Modifier.height(250.dp)) {
             key(replay) { AndroidView(factory = { ActivationVisual(it).apply { replay() } }, modifier = Modifier.fillMaxSize()) }
             Box(Modifier.align(Alignment.TopEnd).padding(4.dp)) { GlassButton(Icons.Rounded.Replay, "Replay the drop") { replay++ } }
         }
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(16.dp))
         Column(Modifier.alpha(0.25f + 0.75f * a)) {
-            VoxaWordmark(54.dp)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                VoxaWordmark(42.dp)
+                Spacer(Modifier.weight(1f))
+                Text(slide.badge, style = MaterialTheme.typography.labelMedium, color = Vx.GemInk)
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(slide.title, style = MaterialTheme.typography.displaySmall, color = Vx.Foam, modifier = Modifier.semantics { heading() })
+            Spacer(Modifier.height(8.dp))
+            Text(slide.spokenIntro, style = MaterialTheme.typography.bodyLarge, color = Vx.Mist)
+            Spacer(Modifier.height(14.dp))
+            slide.bullets.forEach { (heading, body) ->
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 5.dp)
+                        .clip(Vx.Block)
+                        .background(Color(0x14FFFFFF))
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Text(heading, style = MaterialTheme.typography.labelLarge, color = Vx.Foam)
+                    Spacer(Modifier.height(2.dp))
+                    Text(body, style = MaterialTheme.typography.bodyMedium, color = Vx.Mist)
+                }
+            }
             Spacer(Modifier.height(18.dp))
-            Text("Help that takes the shape of what you need.", style = MaterialTheme.typography.displaySmall, color = Vx.Foam, modifier = Modifier.semantics { heading() })
-            Spacer(Modifier.height(12.dp))
-            Text(
-                "Say “Hey Voxa” or type. A plan arrives as a list you can tick, a reply as a draft you can edit, a decision side by side.",
-                style = MaterialTheme.typography.bodyLarge, color = Vx.Mist
-            )
+            if (step < ONBOARDING_SLIDES.lastIndex) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (step > 0) {
+                        OutlinedButton(
+                            onClick = { step-- },
+                            shape = Vx.Pill,
+                            border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+                            modifier = Modifier.weight(1f).heightIn(min = 52.dp)
+                        ) { Text("Back", color = Vx.Foam) }
+                    } else {
+                        OutlinedButton(
+                            onClick = onLook,
+                            shape = Vx.Pill,
+                            border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+                            modifier = Modifier.weight(1f).heightIn(min = 52.dp)
+                        ) { Text("Skip", color = Vx.Mist) }
+                    }
+                    Button(
+                        onClick = { step++ },
+                        shape = Vx.Pill,
+                        modifier = Modifier.weight(1.4f).heightIn(min = 52.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Vx.Ink, contentColor = Vx.OnInk)
+                    ) {
+                        Text("Next", style = MaterialTheme.typography.labelLarge)
+                        Spacer(Modifier.width(8.dp))
+                        Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.size(18.dp))
+                    }
+                }
+            } else {
+                Button(
+                    onClick = onTry,
+                    shape = Vx.Pill,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Vx.Ink, contentColor = Vx.OnInk)
+                ) {
+                    Text("Start first quest · Plan my morning", style = MaterialTheme.typography.labelLarge)
+                    Spacer(Modifier.width(8.dp))
+                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.size(18.dp))
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    QuietAction("Back", color = Vx.Mist) { step-- }
+                    QuietAction("Explore Home first", color = Vx.Mist, onClick = onLook)
+                }
+            }
             Spacer(Modifier.height(10.dp))
-            Text("Every thing you get done earns XP. Keep a daily streak, clear quests, collect badges, and dive from Droplet to Abyss.",
-                style = MaterialTheme.typography.bodyMedium, color = Vx.GemInk)
-            Spacer(Modifier.height(28.dp))
-            Button(
-                onClick = onTry, shape = Vx.Pill, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Vx.Ink, contentColor = Vx.OnInk)
-            ) { Text("Start first quest · Plan my morning", style = MaterialTheme.typography.labelLarge); Spacer(Modifier.width(8.dp)); Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.size(18.dp)) }
-            QuietAction("Look around first", Modifier.fillMaxWidth(), Vx.Mist, onClick = onLook)
-            Spacer(Modifier.height(16.dp))
-            Text("Preview build · no microphone. Screen control stays off until you turn it on. Nothing leaves this phone.", style = MaterialTheme.typography.labelSmall, color = Vx.Mist, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+            Text(
+                "Local open-source AI & on-device voice · Screen control stays off until you allow it.",
+                style = MaterialTheme.typography.labelSmall,
+                color = Vx.Mist,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
             Spacer(Modifier.height(20.dp))
         }
     }
