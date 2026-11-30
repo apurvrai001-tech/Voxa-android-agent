@@ -51,6 +51,9 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
         const val EXTRA_COMMAND = "command"
         /** A spoken question/request captured hands-free while over another app. */
         const val EXTRA_UTTERANCE = "utterance"
+        /** Opens the overlay immediately in listening state when a wake event fires. */
+        const val EXTRA_WAKE_LISTENING = "wake_listening"
+        const val EXTRA_WAKE_ID = "wake_id"
     }
 
     private val agent = androidx.compose.runtime.mutableStateOf<AgentRunner?>(null)
@@ -71,6 +74,7 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
     private var activationVisual: ActivationVisual? = null
     private var screenCue: ScreenCueView? = null
     private var lastReplayToken = -1
+    private var lastWakeListeningId = -1L
 
     override fun onCreate() {
         super.onCreate()
@@ -83,10 +87,12 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
         val prefs = prefsStore.load()
         val userCtx = VoxaPersonalization.fromDevice(this, ConnectionsStore(sp), prefs, prefsStore.lastKind)
         val speechPlayer = FallbackSpeechPlayer(
-            AndroidTtsPlayer(applicationContext),
-            BackendTtsPlayer(applicationContext) { prefsStore.loadBackend() }
+            KokoroTtsPlayer(applicationContext) { prefsStore.loadBackend() },
+            AndroidTtsPlayer(applicationContext)
         )
-        speechCoordinator = SpeechPlaybackCoordinator(speechPlayer)
+        speechCoordinator = SpeechPlaybackCoordinator(speechPlayer) { playing ->
+            VoxaWakeService.setPlaybackBusy(applicationContext, playing, prefsStore.load().wakeWordEnabled)
+        }
         engine = MockAssistantEngine(serviceScope, prefs, prefsStore.loadBackend(), userCtx, onDismissRequested = {
             speechCoordinator.onOverlayClosed()
             stopSelf()
@@ -124,8 +130,16 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
 
         val command = intent?.getStringExtra(EXTRA_COMMAND)
         val utterance = intent?.getStringExtra(EXTRA_UTTERANCE)
+        val wakeListening = intent?.getBooleanExtra(EXTRA_WAKE_LISTENING, false) == true
+        val wakeId = intent?.getLongExtra(EXTRA_WAKE_ID, -1L) ?: -1L
         val steps = command?.let(AgentCommands::parse)
-        if (command != null && steps != null) {
+        if (wakeListening) {
+            if (wakeId > 0L && wakeId == lastWakeListeningId) return START_STICKY
+            lastWakeListeningId = wakeId
+            if (view != null) return START_STICKY
+            agent.value?.stop(); agent.value = null
+            engine.showWakeListening()
+        } else if (command != null && steps != null) {
             agent.value?.stop()
             agent.value = AgentRunner(this, serviceScope, command, steps)
         } else if (!utterance.isNullOrBlank()) {
@@ -236,6 +250,8 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
             try {
                 wm.addView(compose, params)
                 view = compose
+                val wakeEnabled = VoxaPrefsStore(getSharedPreferences("voxa_demo_preferences", MODE_PRIVATE)).load().wakeWordEnabled
+                VoxaWakeService.setForegroundMicBusy(applicationContext, true, wakeEnabled)
             } catch (_: RuntimeException) {
                 stopSelf()
             }
@@ -323,7 +339,10 @@ class OverlayService : Service(), LifecycleOwner, SavedStateRegistryOwner, ViewM
 
     override fun onDestroy() {
         serviceScope.cancel()
+        lastWakeListeningId = -1L
         if (::speechCoordinator.isInitialized) speechCoordinator.shutdown()
+        val wakeEnabled = VoxaPrefsStore(getSharedPreferences("voxa_demo_preferences", MODE_PRIVATE)).load().wakeWordEnabled
+        VoxaWakeService.setForegroundMicBusy(applicationContext, false, wakeEnabled)
         removeActivation()
         removeCue()
         view?.let {

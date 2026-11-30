@@ -215,3 +215,4 @@ class RefineRequest(BaseModel):
 
 class TtsRequest(BaseModel):
     text: str = Field(min_length=1, max_length=500)
+    voice: str = Field(default="af_heart", max_length=40)

@@ -180,7 +180,7 @@ data class VoxaPreferences(
     val focusMinutes: Int = 20,
     val draftTone: DraftTone = DraftTone.WARM,
     val personalizeFromApps: Boolean = true,
-    val wakeWordEnabled: Boolean = true
+    val wakeWordEnabled: Boolean = false
 )
 
 sealed interface UserAction {

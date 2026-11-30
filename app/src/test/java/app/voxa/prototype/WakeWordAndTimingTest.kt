@@ -29,4 +29,24 @@ class WakeWordAndTimingTest {
         val noHit = WakeWordMatcher.detect("start a 10 minute timer")
         assertFalse(noHit.matched)
     }
+
+    @Test
+    fun `local wake detector rejects silence and monologue, triggers once on two-word cadence`() {
+        val detector = LocalWakeDetector()
+        val silence = ShortArray(320) { 0 }
+        val speech = ShortArray(320) { idx -> if (idx % 20 < 10) 1400 else -1400 }
+
+        // Silence never triggers
+        repeat(30) { assertFalse(detector.processFrame(silence)) }
+
+        // Continuous monologue (>30 frames) never triggers
+        repeat(45) { assertFalse(detector.processFrame(speech)) }
+        detector.reset()
+
+        // Two-word "Hey Voxa" cadence: ~160ms word1, ~80ms gap, ~280ms word2, then end silence
+        repeat(8) { assertFalse(detector.processFrame(speech)) }
+        repeat(4) { assertFalse(detector.processFrame(silence)) }
+        repeat(14) { assertFalse(detector.processFrame(speech)) }
+        assertTrue(detector.processFrame(silence))
+    }
 }

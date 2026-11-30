@@ -59,6 +59,7 @@ import java.util.Calendar
 class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_VOICE_UTTERANCE = "voice_utterance"
+        const val EXTRA_WAKE_LISTENING = "wake_listening"
         private const val STATE_LAST_SPOKEN_REPLY_ID = "last_spoken_reply_id"
     }
 
@@ -81,10 +82,12 @@ class MainActivity : ComponentActivity() {
         val userCtx = VoxaPersonalization.fromDevice(this, ConnectionsStore(sp), prefs, prefsStore.lastKind)
         val lastSpokenId = savedInstanceState?.getLong(STATE_LAST_SPOKEN_REPLY_ID, 0L) ?: 0L
         val speechPlayer = FallbackSpeechPlayer(
-            AndroidTtsPlayer(applicationContext),
-            BackendTtsPlayer(applicationContext) { prefsStore.loadBackend() }
+            KokoroTtsPlayer(applicationContext) { prefsStore.loadBackend() },
+            AndroidTtsPlayer(applicationContext)
         )
-        speechCoordinator = SpeechPlaybackCoordinator(speechPlayer, lastSpokenId)
+        speechCoordinator = SpeechPlaybackCoordinator(speechPlayer, lastSpokenId) { playing ->
+            VoxaWakeService.setPlaybackBusy(applicationContext, playing, prefsStore.load().wakeWordEnabled)
+        }
         engine = MockAssistantEngine(activityScope, prefs, prefsStore.loadBackend(), userCtx)
         activityScope.launch {
             engine.state.collect { speechCoordinator.onStateChanged(it) }
@@ -159,7 +162,7 @@ class VoxaPrefsStore(private val sp: SharedPreferences) {
         focusMinutes = sp.getInt("focus_minutes", 20),
         draftTone = DraftTone.entries.firstOrNull { it.name == sp.getString("draft_tone", null) } ?: DraftTone.WARM,
         personalizeFromApps = sp.getBoolean("personalize_from_apps", true),
-        wakeWordEnabled = sp.getBoolean("wake_word_enabled", true)
+        wakeWordEnabled = sp.getBoolean("wake_word_enabled", false)
     )
     fun save(p: VoxaPreferences) = sp.edit()
         .putString("answer_style", if (p.detailedAnswers) "DETAILED" else "CONCISE")
@@ -237,7 +240,24 @@ private fun VoxaApp(
     // The overlay can earn XP too; pick that up whenever Voxa comes back to the front.
     val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle) {
-        val o = androidx.lifecycle.LifecycleEventObserver { _, e -> if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) game = gameStore.load() }
+        val o = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                game = gameStore.load()
+                val latest = store.load()
+                val permOk = ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+                if (latest.wakeWordEnabled && !permOk && !SystemHotword.status(context).supported) {
+                    val disabled = latest.copy(wakeWordEnabled = false)
+                    store.save(disabled)
+                    VoxaWakeService.stop(context)
+                    prefs = disabled
+                    engine.preferences = disabled
+                } else if (latest != prefs) {
+                    prefs = latest
+                    engine.preferences = latest
+                }
+            }
+        }
         lifecycle.addObserver(o); onDispose { lifecycle.removeObserver(o) }
     }
     LaunchedEffect(state) {
@@ -260,6 +280,11 @@ private fun VoxaApp(
         if (!pendingVoiceUtterance.isNullOrBlank()) {
             askTyped(pendingVoiceUtterance)
             onConsumeVoiceUtterance()
+        }
+    }
+    LaunchedEffect(prefs.wakeWordEnabled) {
+        if (prefs.wakeWordEnabled && !SystemHotword.status(context).supported) {
+            VoxaWakeService.start(context)
         }
     }
     LaunchedEffect(prefs.wakeWordEnabled) {
@@ -301,23 +326,35 @@ private fun VoxaApp(
             voicePartial = ""
             if (pendingWakeStart) {
                 pendingWakeStart = false
-                VoxaWakeService.start(context)
+                if (!VoxaWakeService.start(context)) {
+                    val reverted = prefs.copy(wakeWordEnabled = false)
+                    prefs = reverted; engine.preferences = reverted; store.save(reverted)
+                }
             } else {
                 voiceInput.start()
             }
         } else {
-            pendingWakeStart = false
-            voiceError = "Microphone permission is needed for voice input."
+            if (pendingWakeStart) {
+                pendingWakeStart = false
+                val reverted = prefs.copy(wakeWordEnabled = false)
+                prefs = reverted; engine.preferences = reverted; store.save(reverted)
+            }
+            voiceError = "Microphone permission denied. Wake phrase is inactive; typed input remains available."
         }
     }
     fun updatePrefs(p: VoxaPreferences) {
         val wakeChanged = p.wakeWordEnabled != prefs.wakeWordEnabled
         prefs = p; engine.preferences = p; store.save(p); stored = store.storedSummary()
         if (wakeChanged && p.wakeWordEnabled) {
+            if (SystemHotword.status(context).supported) return
             val granted = ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) ==
                 android.content.pm.PackageManager.PERMISSION_GRANTED
-            if (granted) VoxaWakeService.start(context)
-            else {
+            if (granted) {
+                if (!VoxaWakeService.start(context)) {
+                    val reverted = p.copy(wakeWordEnabled = false)
+                    prefs = reverted; engine.preferences = reverted; store.save(reverted)
+                }
+            } else {
                 pendingWakeStart = true
                 micPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
             }
@@ -355,8 +392,11 @@ private fun VoxaApp(
     Box(Modifier.fillMaxSize().background(if (darkGround) Color(0xFF03040A) else Vx.Abyss)) {
         when {
             screen == Screen.Onboarding -> Onboarding(
+                voiceSupported = android.speech.SpeechRecognizer.isRecognitionAvailable(context),
                 onSpeakIntro = onSpeakIntro,
-                onTry = { store.setOnboarded(true); ask(ResponseKind.PLAN, ResponseKind.PLAN.sampleUtterance) },
+                onVoice = { speakSheet = true; startVoice() },
+                onSubmitTyped = { text -> store.setOnboarded(true); askTyped(text) },
+                onTry = { store.setOnboarded(true); ask(ResponseKind.PLAN, "Help me plan my study session.") },
                 onLook = { store.setOnboarded(true); screen = Screen.Home }
             )
             screen == Screen.Settings -> PreferencesScreen(
@@ -510,7 +550,14 @@ private val ONBOARDING_SLIDES = listOf(
 
 // ---------------- Onboarding: 4-step self-introduction & capabilities ----------------
 @Composable
-private fun Onboarding(onSpeakIntro: (String) -> Unit, onTry: () -> Unit, onLook: () -> Unit) {
+private fun Onboarding(
+    voiceSupported: Boolean,
+    onSpeakIntro: (String) -> Unit,
+    onVoice: () -> Unit,
+    onSubmitTyped: (String) -> Unit,
+    onTry: () -> Unit,
+    onLook: () -> Unit
+) {
     val motion = remember { motionEnabled() }
     var revealed by remember { mutableStateOf(!motion) }
     LaunchedEffect(Unit) { if (motion) { delay(900); revealed = true } }
@@ -540,7 +587,7 @@ private fun Onboarding(onSpeakIntro: (String) -> Unit, onTry: () -> Unit, onLook
             Text(slide.title, style = MaterialTheme.typography.displaySmall, color = Vx.Foam, modifier = Modifier.semantics { heading() })
             Spacer(Modifier.height(8.dp))
             Text(slide.spokenIntro, style = MaterialTheme.typography.bodyLarge, color = Vx.Mist)
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
             slide.bullets.forEach { (heading, body) ->
                 Column(
                     Modifier
@@ -555,7 +602,25 @@ private fun Onboarding(onSpeakIntro: (String) -> Unit, onTry: () -> Unit, onLook
                     Text(body, style = MaterialTheme.typography.bodyMedium, color = Vx.Mist)
                 }
             }
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(14.dp))
+            StageInput(
+                placeholder = "Type anything, or try the study plan…",
+                leading = {
+                    if (voiceSupported) {
+                        Icon(
+                            Icons.Rounded.Mic,
+                            contentDescription = "Speak to Voxa",
+                            tint = Text70,
+                            modifier = Modifier
+                                .padding(end = 10.dp)
+                                .size(22.dp)
+                                .clickable(role = Role.Button, onClick = onVoice)
+                        )
+                    }
+                },
+                onSend = onSubmitTyped
+            )
+            Spacer(Modifier.height(14.dp))
             if (step < ONBOARDING_SLIDES.lastIndex) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (step > 0) {
@@ -591,13 +656,13 @@ private fun Onboarding(onSpeakIntro: (String) -> Unit, onTry: () -> Unit, onLook
                     modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Vx.Ink, contentColor = Vx.OnInk)
                 ) {
-                    Text("Start first quest · Plan my morning", style = MaterialTheme.typography.labelLarge)
+                    Text("Help me plan my study session.", style = MaterialTheme.typography.labelLarge)
                     Spacer(Modifier.width(8.dp))
                     Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.size(18.dp))
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     QuietAction("Back", color = Vx.Mist) { step-- }
-                    QuietAction("Explore Home first", color = Vx.Mist, onClick = onLook)
+                    QuietAction("Skip", color = Vx.Mist, onClick = onLook)
                 }
             }
             Spacer(Modifier.height(10.dp))
@@ -678,10 +743,50 @@ private fun PreferencesScreen(
                     ChoicePill("Off", !prefs.personalizeFromApps) { onPrefs(prefs.copy(personalizeFromApps = false)) }
                 }
                 HorizontalDivider(color = Vx.Hairline, modifier = Modifier.padding(vertical = 14.dp))
-                PrefGroup("Hands-free “Hey Voxa”", "Listen anywhere · 5s start gap · 6s mid-sentence pause.") {
-                    ChoicePill("On", prefs.wakeWordEnabled) { onPrefs(prefs.copy(wakeWordEnabled = true)) }
-                    ChoicePill("Off", !prefs.wakeWordEnabled) { onPrefs(prefs.copy(wakeWordEnabled = false)) }
+                val prefContext = androidx.compose.ui.platform.LocalContext.current
+                val hotwordStatus = remember { SystemHotword.status(prefContext) }
+                var confirmFallbackWake by remember { mutableStateOf(false) }
+                if (hotwordStatus.supported) {
+                    PrefGroup(
+                        "System-managed “Hey Voxa”",
+                        "Uses Android's system assistant hotword path with zero idle app mic."
+                    ) {
+                        ChoicePill("On", prefs.wakeWordEnabled) { onPrefs(prefs.copy(wakeWordEnabled = true)) }
+                        ChoicePill("Off", !prefs.wakeWordEnabled) { onPrefs(prefs.copy(wakeWordEnabled = false)) }
+                    }
+                } else {
+                    val note = when {
+                        prefs.wakeWordEnabled -> "Active · ongoing notification has Stop. Idle audio stays in memory only."
+                        VoxaWakeService.lastBlockedReason != null -> "Wake phrase is inactive · ${VoxaWakeService.lastBlockedReason}"
+                        else -> "Off by default (system hotword unavailable on this device). Typed input always works."
+                    }
+                    PrefGroup("Always listen for “Hey Voxa”", note) {
+                        ChoicePill("Off", !prefs.wakeWordEnabled) { onPrefs(prefs.copy(wakeWordEnabled = false)) }
+                        ChoicePill("On", prefs.wakeWordEnabled) {
+                            if (!prefs.wakeWordEnabled) confirmFallbackWake = true
+                        }
+                    }
                 }
+                if (confirmFallbackWake) AlertDialog(
+                    onDismissRequest = { confirmFallbackWake = false },
+                    containerColor = Vx.FrostSolid,
+                    title = { Text("Always listen for “Hey Voxa”?", color = Vx.Ink) },
+                    text = {
+                        Text(
+                            "System-managed hotword isn't available on this device. Turning this on lets Voxa use the microphone while idle for local in-memory keyword detection only — audio is never saved, uploaded, or transcribed before detection. An ongoing notification with a Stop button stays visible, and Android may limit background or lock-screen access.",
+                            color = Vx.InkSoft
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmFallbackWake = false
+                            onPrefs(prefs.copy(wakeWordEnabled = true))
+                        }) { Text("Enable & allow mic", color = Vx.Tide) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmFallbackWake = false }) { Text("Keep off", color = Vx.InkSoft) }
+                    }
+                )
             }
             FrostPanel {
                 Text("What Voxa has stored", style = MaterialTheme.typography.titleMedium, color = Vx.Ink)

@@ -28,6 +28,7 @@ class MockAssistantEngine(
     private var timerJob: Job? = null
     private var livePayload: ResponsePayload? = null
     private val replySeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val askSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
     // Per-kind session state. Reset when that kind is asked for again.
     private var answerDetailed = false
@@ -52,6 +53,7 @@ class MockAssistantEngine(
         when (action) {
             is UserAction.Ask -> ask(action)
             UserAction.Cancel -> {
+                askSeq.incrementAndGet()
                 transitionJob?.cancel()
                 _state.update { it.copy(phase = AssistantPhase.Idle, orbVisualActive = false, notice = "Stopped · nothing changed") }
             }
@@ -59,6 +61,7 @@ class MockAssistantEngine(
             UserAction.ExpandCard -> _state.update { it.copy(cardExpanded = true) }
             UserAction.CollapseCard -> _state.update { it.copy(cardExpanded = false) }
             UserAction.DismissOverlay -> {
+                askSeq.incrementAndGet()
                 transitionJob?.cancel(); stopTimer()
                 _state.update { it.copy(phase = AssistantPhase.Idle, orbVisualActive = false, notice = null) }
                 onDismissRequested()
@@ -136,7 +139,22 @@ class MockAssistantEngine(
         }
     }
 
+    fun showWakeListening() {
+        askSeq.incrementAndGet()
+        transitionJob?.cancel()
+        _state.update {
+            it.copy(
+                phase = AssistantPhase.Listening("Listening…"),
+                cardExpanded = true,
+                orbVisualActive = true,
+                activationReplayToken = it.activationReplayToken + 1,
+                notice = null
+            )
+        }
+    }
+
     private fun ask(action: UserAction.Ask) {
+        val mySeq = askSeq.incrementAndGet()
         transitionJob?.cancel()
         resetSession(action.kind, action)
         val transcript = "“${action.utterance.trim()}”"
@@ -153,21 +171,33 @@ class MockAssistantEngine(
         }
         transitionJob = scope.launch {
             delay(if (action.withActivation) 1500 else 500)
+            if (askSeq.get() != mySeq) return@launch
             _state.update { it.copy(phase = AssistantPhase.Thinking(thinkingLabel(action.kind), transcript)) }
             val live = if (backendConfig.enabled) {
                 VoxaBackendClient.ask(backendConfig, action.utterance, action.kind, action.minutes, preferences, userContext)
             } else null
+            if (askSeq.get() != mySeq) return@launch
             if (live != null) {
                 applyLivePayload(live.payload)
             } else {
                 livePayload = null
                 delay(700)
             }
+            if (askSeq.get() != mySeq) return@launch
             val payload = build(action.kind)
             _state.update { it.copy(kind = payload.kind, phase = AssistantPhase.Speaking(payload.spokenSummary, payload)) }
             delay(500)
+            if (askSeq.get() != mySeq) return@launch
             val nextReplyId = replySeq.incrementAndGet()
-            _state.update { it.copy(kind = payload.kind, phase = AssistantPhase.Presenting(build(payload.kind)), replyId = nextReplyId, orbVisualActive = false) }
+            _state.update {
+                it.copy(
+                    kind = payload.kind,
+                    phase = AssistantPhase.Presenting(build(payload.kind)),
+                    replyId = nextReplyId,
+                    orbVisualActive = false,
+                    notice = if (backendConfig.enabled && live == null) "Offline or backend unavailable · using local response" else null
+                )
+            }
         }
     }
 

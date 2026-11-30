@@ -15,8 +15,19 @@ android {
         versionName = "0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("VOXA_KEYSTORE_PATH")
+                ?: "${System.getProperty("user.home")}/.android/debug.keystore"
+            storeFile = file(ksPath)
+            storePassword = System.getenv("VOXA_KEYSTORE_PASS") ?: "android"
+            keyAlias = System.getenv("VOXA_KEY_ALIAS") ?: "androiddebugkey"
+            keyPassword = System.getenv("VOXA_KEY_PASS") ?: "android"
+        }
+    }
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

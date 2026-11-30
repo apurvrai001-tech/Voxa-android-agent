@@ -61,7 +61,8 @@ Return ONLY a single valid JSON object matching one of the allowlisted ResponseK
 Honesty rules:
 1. Never invent personal user facts, contacts, schedules, or claim an action was already executed.
 2. Unknown or ambiguous requests MUST use kind="CLARIFY".
-3. Output strictly JSON, no markdown fences or extra commentary."""
+3. spokenSummary MUST sound like a warm, natural, helpful human assistant speaking aloud (e.g., "Right there to plan your refreshing morning! Let's start with your top priority and clear distractions."), never a robotic card description.
+4. Output strictly JSON, no markdown fences or extra commentary."""
 
 
 def _extract_json(text: str) -> Dict[str, Any]:

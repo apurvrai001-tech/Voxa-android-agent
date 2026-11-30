@@ -1,110 +1,109 @@
 # Voxa — Voice-First GenUI Android Assistant
 
-Voxa is a native Android (**Kotlin + Jetpack Compose**) voice-first assistant paired with an **open-source FastAPI multi-model backend** (Ollama, vLLM / llama.cpp, ensemble scoring, and deterministic rule fallback). Instead of plain chat bubbles, every request renders as the **exact interactive UI component** the intent calls for—backed by real on-device voice recognition, spoken feedback, and per-step consented device automation.
+Voxa is a native Android (**Kotlin + Jetpack Compose**) assistant paired with a self-hosted **FastAPI** open-source model backend (Ollama, OpenAI-compatible vLLM / llama.cpp, ensemble scoring, and deterministic rule fallback). Every request renders as the **exact interactive UI component** the intent calls for (`VoxaContract`), backed by Android `TextToSpeech` spoken summaries, first-run onboarding, and per-step consented device automation.
 
 ---
 
-## Key Capabilities
+## Standalone Android APK (No LLM Download Required)
 
-- **Live Voice Input & Spoken Output (`VoxaVoice.kt`)**
-  - On-device `SpeechRecognizer` with live partial transcripts, runtime `RECORD_AUDIO` permission flow, and `TextToSpeech` spoken summaries.
-  - Tap the mic icon in the Ask bar or voice sheet to speak naturally; quick-pick starters remain available as fallback.
-- **7 Strict GenUI Response Kinds (`VoxaContract.kt`, `VoxaStage.kt`)**
-  - `QUICK_ANSWER`, `PLAN`, `COMPARISON`, `DRAFT`, `FOCUS_TIMER`, `SCREEN_GUIDE`, and `CLARIFY`.
-  - Unknown or ambiguous utterances route safely to `CLARIFY` instead of hallucinating.
-- **Open-Source Multi-Model Backend (`backend/`)**
-  - Auto-discovers local **Ollama** (`qwen2.5:7b-instruct`, `llama3.1:8b`, `mistral:7b-instruct`, `gemma2:9b`) and **OpenAI-compatible** (`vLLM`, `llama.cpp`, `LM Studio`) models.
-  - Supports `auto`, `ensemble` (multi-model scoring), and deterministic `RuleFallbackEngine` with fuzzy Levenshtein-1 intent matching and an O(1) LRU + TTL response cache.
-- **Real On-Device App Control With Per-Step Consent (`AgentCommands.kt`, `AgentRunner.kt`, `VoxaControlService.kt`)**
-  - Discovers installed launchable apps and browsers (`ConnectionsStore`).
-  - Executes multi-step tasks (`open`, `tap`, `type`, `scroll`, `back`, `search`, `text`, `email`, `whatsapp`, `call`, `alarm`, `timer`) **one user-approved step at a time**—highlighting targets on screen, blocking password fields and unconnected apps, and warning strongly on sensitive actions (`send`, `buy`, `delete`, `erase`, `authorize`).
-- **Hardened Security (CompTIA Security+ / OWASP Mobile & API)**
-  - HTTPS enforcement for remote backends, USSD/MMI dial-code sanitization, dangerous URI scheme blocking (`javascript:`, `file:`, `intent:`), Accessibility password-node redaction, backend CORS allowlisting, security headers, rate limiting, payload size caps, optional `X-Voxa-Token` auth, SSRF protection, and prompt-injection delimiter framing.
-- **Gamified Focus & Progress (`Game.kt`, `GameUi.kt`)**
-  - 9 water levels (*Droplet → Abyss*), daily streaks, rotating daily quests, 90-second action combos, and 13 local badges.
+- **Download:** [`releases/voxa-android-independent.apk`](releases/voxa-android-independent.apk)
+- **Independent Open-Source Use:** Installs and runs directly on Android (API 26+) with zero local LLM download required. When no self-hosted backend is connected, Voxa automatically uses its built-in on-device assistant responses and Android `TextToSpeech` fallback (`FallbackSpeechPlayer`), while optionally supporting any self-hosted FastAPI/Ollama/OpenAI-compatible endpoint in **Preferences**.
 
 ---
 
-## Architecture Overview
+## Stack & Architecture
 
-```text
-┌─────────────────────────── Android App (Kotlin / Compose) ───────────────────────────┐
-│                                                                                      │
-│  VoxaVoiceInput (STT) ──▶ IntentRouter / AgentCommands ──▶ VoxaBackendClient         │
-│         │                                                         │                  │
-│         ▼                                                         ▼                  │
-│   VoxaSpeaker (TTS) ◀── VoxaStage (7 GenUI Views) ◀── FastAPI /v1/ask (HTTPS/Local)  │
-│                                                                                      │
-│  AgentRunner ──(per-step Allow)──▶ VoxaControlService (Accessibility) / Sender       │
-└──────────────────────────────────────────────────────────────────────────────────────┘
-                                           │
-                                           ▼
-┌─────────────────────────── FastAPI Backend (Python) ─────────────────────────────────┐
-│  Security Middleware (CORS, Headers, Rate Limit, 32KB Cap, Optional Bearer Token)    │
-│         │                                                                            │
-│         ▼                                                                            │
-│  MultiModelOrchestrator ──▶ O(1) LRU+TTL Cache                                       │
-│         ├── OllamaAdapter (localhost:11434)                                          │
-│         ├── OpenAICompatAdapter (localhost:8001/v1)                                  │
-│         └── RuleFallbackEngine (Levenshtein-1 + deterministic typed JSON)            │
-└──────────────────────────────────────────────────────────────────────────────────────┘
+- **Android Client (`app/`, Min SDK 26 / Target SDK 35):**
+  - **UI & GenUI Stage:** Jetpack Compose + Material 3 (`VoxaApp.kt`, `VoxaHome.kt`, `VoxaStage.kt`, `VoxaTheme.kt`), 7 strict `ResponseKind` views (`QUICK_ANSWER`, `PLAN`, `COMPARISON`, `DRAFT`, `FOCUS_TIMER`, `SCREEN_GUIDE`, `CLARIFY`), and `ActivationVisual` water-orb drop animation.
+  - **Speech Output:** Provider-agnostic `SpeechPlayer` interface (`SpeechPlayback.kt`) backed by Android's built-in `TextToSpeech` (`AndroidTtsPlayer`), coordinated outside Compose rendering via `SpeechPlaybackCoordinator` (one summary per stable `replyId`, `QUEUE_FLUSH` interruption, stale-callback filtering).
+  - **On-Device Actions:** `AgentCommands` + `AgentRunner` + `VoxaControlService` (Accessibility) + `Sender` (SMS/Contacts/Intents), strictly gated by one-step-per-*Allow* user consent and connected-app allowlisting (`ConnectionsStore`).
+  - **Personalization:** `VoxaPersonalization` infers high-level categories only from apps explicitly connected by the user when opted in.
+- **Backend (`backend/`, Python 3.12+ / FastAPI):**
+  - **Orchestrator:** `MultiModelOrchestrator` (`providers.py`) supporting Ollama, OpenAI-compatible servers (`vLLM`, `llama.cpp`), `ensemble` scoring, and deterministic `RuleFallbackEngine` with Levenshtein-1 typo recovery and an O(1) LRU + TTL response cache.
+  - **Security:** Explicit CORS allowlist, security headers (`nosniff`, `DENY`, `no-store`, `no-referrer`, `CSP`), 32 KB body cap, sliding-window rate limiter, optional `VOXA_API_TOKEN` bearer auth, SSRF scheme/redirect guards, and `<user_utterance>` prompt-injection delimiters.
+
+---
+
+## First-Run Onboarding & Spoken Replies
+
+- **First-Run Onboarding:** Launches automatically for new users (`onboarded == false`), starting with `"Help me plan my study session."`, offering typed input, voice input (where supported), and **Skip**. Completion persists **only** on finish or skip. Returning users can replay it via **Preferences → Replay introduction**.
+- **Spoken Replies:** `SpeechPlaybackCoordinator` speaks `spokenSummary` (or the first complete visible sentence if summary is empty, skipping raw JSON and metadata) once per completed reply ID, stops on overlay dismissal/cancellation, and interrupts cleanly on newer replies.
+
+---
+
+## Wake-Word Compatibility & Microphone Behavior
+
+- **System-Managed Path Preferred (`SystemHotword.kt`):**
+  - When a device grants Voxa `RoleManager.ROLE_ASSISTANT` **and** `android.permission.CAPTURE_AUDIO_HOTWORD` (`VoiceInteractionService` enrollment), Voxa uses the system-managed hotword path: zero Voxa-owned idle mic streams, zero pre-trigger audio, and command capture starts only after a verified system wake event.
+- **Explicit Off-by-Default Fallback (`Always listen for “Hey Voxa”`):**
+  - On devices without system-managed custom-phrase enrollment (including `VoxaPreview` `sdk_gphone64_arm64`, Android 15 / API 35), Voxa offers an explicit **off-by-default** toggle in **Preferences**. It never enables silently.
+  - Enabling requires confirming an in-context disclosure and granting `RECORD_AUDIO`. While active, `VoxaWakeService` runs as a `FOREGROUND_SERVICE_MICROPHONE` with an ongoing notification and **Stop** action.
+  - Idle audio is processed strictly in memory by `LocalWakeDetector` (never saved, uploaded, or passed to transcription). Wake detection pauses during command capture and spoken TTS playback, and stops immediately on opt-out, notification **Stop**, or permission revocation.
+  - Android OEMs may still restrict background or lock-screen microphone capture; if denied or blocked, typed input remains available and Preferences shows that the wake phrase is inactive.
+
+---
+
+## Internet & Hosted Backend Requirements
+
+- **Clean Install Behavior:** Remote backends must use `https://` (`http://` is restricted in `network_security_config.xml` and `VoxaBackendClient.validateBackendUrl` to loopback/emulator hosts `10.0.2.2`, `127.0.0.1`, `localhost`).
+- **No Hosted Endpoint Bundled:** No production hosted HTTPS Voxa backend URL is currently deployed in this repository; without a reachable backend, Voxa displays an offline/backend-unavailable notice and responds using local on-device fallback data.
+- **Secrets:** API keys/tokens (`VOXA_API_TOKEN`) stay server-side or in user-configured runtime headers—never committed to source control.
+
+---
+
+## APK Installation, Contributor Setup & Backend Config
+
+### Install APK
+```bash
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
+*(Use `-r` to preserve existing app data.)*
 
----
-
-## Quick Start
-
-### 1. Start the Open-Source Backend
+### Run FastAPI Backend Locally
 ```bash
 cd backend
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn main:app --host 0.0.0.0 --port 8000
+VOXA_ENV=production VOXA_RATE_LIMIT_PER_MIN=120 uvicorn main:app --host 0.0.0.0 --port 8000
 ```
-*(Optional)* Pull a local open-source model with Ollama:
+Or with Docker Compose:
 ```bash
-ollama pull qwen2.5:7b-instruct
+cd backend && docker compose up --build
 ```
+Optional environment variables:
+- `OLLAMA_URL=http://localhost:11434`
+- `OPENAI_COMPAT_URL=http://localhost:8001/v1`
+- `VOXA_API_TOKEN=<shared-secret>`
+- `VOXA_CORS_ORIGINS=http://localhost,http://127.0.0.1,http://10.0.2.2`
 
-### 2. Build & Install the Android App
+### Build & Test Commands
 ```bash
-./gradlew assembleDebug testDebugUnitTest
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
-> **Note:** Use `adb install -r` so existing app preferences and connections are preserved.
+# Backend (74 deterministic tests: API, usability, A/B, personalization, Security+)
+cd backend && OLLAMA_URL=http://127.0.0.1:19999 OPENAI_COMPAT_URL=http://127.0.0.1:19998/v1 .venv/bin/pytest -v
 
-### 3. Run Verification Suites
-- **Backend (72 tests — API, 56 usability utterances, 3 A/B tests, 7 Security+ checks):**
-  ```bash
-  cd backend && .venv/bin/pytest -v
-  ```
-- **Android JVM Unit Tests (24 test methods — routing, commands, game rules, DSA, Security+):**
-  ```bash
-  ./gradlew testDebugUnitTest
-  ```
+# Android JVM unit tests (32 test methods) + Debug & Signed Release APKs
+./gradlew testDebugUnitTest assembleDebug assembleRelease
+```
 
 ---
 
-## Documentation & Studio Guides
+## Verification Status
 
-| Guide | Description |
-| :--- | :--- |
-| [Architecture Guide](docs/ARCHITECTURE.md) | System design, `VoxaContract` schema allowlist, DSA internals, and Accessibility pipeline |
-| [Backend & LLM Setup](docs/BACKEND_SETUP.md) | FastAPI endpoints, Ollama/vLLM configuration, Docker Compose, and environment variables |
-| [Voice & Testing Guide](docs/VOICE_AND_TESTING.md) | Live voice testing on physical devices & emulator, plus usability, A/B, and unit test suites |
-| [Security Hardening Guide](docs/SECURITY.md) | CompTIA Security+ / OWASP Mobile & API controls across client and server |
+| Area | Verified | Pending / Device-Specific |
+| :--- | :--- | :--- |
+| **Backend `pytest` (74 tests)** | Passed (`test_api`, `test_usability_ab`, `test_security`, `test_personalization`) | Hosted HTTPS deployment URL pending |
+| **Android JVM unit tests (32 methods)** | Passed (`AgentCommands`, `GameRules`, `IntentRouter`, `Personalization`, `SecurityHardening`, `SpeechPlayback`, `UsabilityAndRouting`, `WakeWordAndTiming`) | — |
+| **Android Debug & Release R8 Builds** | Passed (`assembleDebug`, `assembleRelease` with ProGuard/R8) | — |
+| **TTS Playback (`VoxaPreview`)** | `SpeechPlaybackCoordinator` lifecycle verified in unit tests & `logcat`; `GoogleTTS.apk` (`libtts_android.so`) crashes natively on Android 15 arm64 emulator image | Audible `TextToSpeech` playback on a physical Android device |
+| **System `"Hey Voxa"` Wake Word** | Verified `VoxaPreview` lacks `ROLE_ASSISTANT` & `CAPTURE_AUDIO_HOTWORD`; zero idle mic when off | Physical OEM/system-privileged device verification |
+| **Fallback `"Always listen"` Mode** | Off by default; explicit consent dialog, notification **Stop**, and `LocalWakeDetector` unit tests pass | Physical-device false-accept, background, and lock-screen behavior |
 
 ---
 
-## Repository Layout
+## Documentation Guides
 
-```text
-voxa/
-├── app/                     # Native Android app (Kotlin, Jetpack Compose, Accessibility, Voice)
-├── backend/                 # FastAPI multi-model orchestrator, schemas, Docker, pytest suites
-├── brand/                   # Calligraphic wordmark SVGs, orb assets, and identity studies
-├── docs/                    # Architecture, backend, voice/testing, and security guides
-├── gradle/                  # Gradle wrapper and version catalog
-└── build.gradle.kts         # Root Gradle configuration
-```
+- [Architecture Guide](docs/ARCHITECTURE.md)
+- [Backend & LLM Setup](docs/BACKEND_SETUP.md)
+- [Voice & Testing Guide](docs/VOICE_AND_TESTING.md)
+- [Security Hardening Guide](docs/SECURITY.md)

@@ -50,12 +50,22 @@ class SpeechPlaybackTest {
     )
 
     @Test
-    fun `extracts spokenSummary or falls back to first complete sentence and skips raw JSON`() {
-        val withSummary = quick("Focus", "Start with one 10-minute block.", "Longer answer. Second sentence.")
-        assertEquals("Start with one 10-minute block.", SpeechText.fromPayload(withSummary))
+    fun `speaks conversational LLM summary when present and falls back when blank or raw JSON`() {
+        val withSummary = quick("Focus", "Right there to help you lock in for 10 minutes!", "Longer text.")
+        assertEquals("Right there to help you lock in for 10 minutes!", SpeechText.fromPayload(withSummary))
 
-        val noSummary = quick("Focus", "", "Pick one priority first! Then mute alerts.")
-        assertEquals("Pick one priority first!", SpeechText.fromPayload(noSummary))
+        val noSummaryPlan = PlanPayload(
+            title = "Morning plan",
+            spokenSummary = "",
+            meta = meta,
+            steps = listOf(
+                PlanStep("1", "Pick your top priority", checked = false),
+                PlanStep("2", "Mute notifications for 20 minutes", checked = false)
+            ),
+            shortened = false
+        )
+        val spokenPlan = SpeechText.fromPayload(noSummaryPlan)!!
+        assertTrue(spokenPlan.contains("pick your top priority"))
 
         val rawJson = quick("Bad", "{\"kind\":\"QUICK_ANSWER\"}", "{\"raw\":true}")
         assertNull(SpeechText.fromPayload(rawJson))
@@ -126,18 +136,18 @@ class SpeechPlaybackTest {
     }
 
     @Test
-    fun `fallback speech player retries on fallback when primary errors`() {
+    fun `fallback speech player retries on Android TTS when primary errors`() {
         val primary = FakeSpeechPlayer(isReady = true)
         val fallback = FakeSpeechPlayer(isReady = true)
         val combined = FallbackSpeechPlayer(primary, fallback)
         val coord = SpeechPlaybackCoordinator(combined)
-        val p1 = quick("A", "Hello from fallback.", "Hello.")
+        val p1 = quick("A", "Hello from Kokoro.", "Hello.")
 
         coord.onStateChanged(AssistantUiState(phase = AssistantPhase.Presenting(p1), replyId = 1L))
         assertEquals(1, primary.spoken.size)
         val uid = primary.spoken[0].first
-        primary.currentListener?.onError(uid, "primary_crashed")
+        primary.currentListener?.onError(uid, "kokoro_offline")
         assertEquals(1, fallback.spoken.size)
-        assertEquals("Hello from fallback.", fallback.spoken[0].second)
+        assertEquals("Hello from Kokoro.", fallback.spoken[0].second)
     }
 }

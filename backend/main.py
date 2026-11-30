@@ -1,10 +1,9 @@
 from collections import defaultdict, deque
 import hmac
+import io
 import os
+from pathlib import Path
 import re
-import shutil
-import subprocess
-import tempfile
 import time
 from typing import Deque, Dict
 import uuid
@@ -93,6 +92,26 @@ def require_api_token(
 
 orchestrator = MultiModelOrchestrator()
 
+_MODELS_DIR = Path(__file__).resolve().parent / "models"
+_KOKORO_MODEL = _MODELS_DIR / "kokoro-v1.0.int8.onnx"
+_KOKORO_VOICES = _MODELS_DIR / "voices-v1.0.bin"
+_KOKORO_ALLOWED_VOICES = {"af_heart", "af_bella", "af_sarah", "af_nicole", "af_sky", "am_adam"}
+_kokoro_instance = None
+
+
+def _get_kokoro():
+    global _kokoro_instance
+    if _kokoro_instance is not None:
+        return _kokoro_instance
+    if not (_KOKORO_MODEL.exists() and _KOKORO_VOICES.exists()):
+        return None
+    try:
+        from kokoro_onnx import Kokoro
+        _kokoro_instance = Kokoro(str(_KOKORO_MODEL), str(_KOKORO_VOICES))
+        return _kokoro_instance
+    except Exception:
+        return None
+
 
 @app.get("/v1/health")
 async def health():
@@ -102,6 +121,7 @@ async def health():
         "providers": {
             "ollama": len(discovered["ollama"]) > 0,
             "openai_compat": len(discovered["openai_compat"]) > 0,
+            "kokoro_tts": _KOKORO_MODEL.exists() and _KOKORO_VOICES.exists(),
             "rule_fallback": True,
         },
         "models": discovered,
@@ -135,32 +155,21 @@ async def refine(req: RefineRequest):
 
 @app.post("/v1/tts", dependencies=[Depends(require_api_token)])
 def tts_synthesize(req: TtsRequest):
-    if not shutil.which("say"):
-        raise HTTPException(status_code=501, detail="Local TTS synthesizer unavailable on this host")
+    kokoro = _get_kokoro()
+    if kokoro is None:
+        raise HTTPException(status_code=501, detail="Kokoro TTS model files not installed")
     safe_text = _sanitize_text(req.text, 500).strip()
     if not safe_text:
         raise HTTPException(status_code=422, detail="Empty text")
-    fd, tmp_path = tempfile.mkstemp(prefix="voxa_tts_", suffix=".wav")
-    os.close(fd)
-    voice = os.getenv("VOXA_TTS_VOICE", "Samantha").strip() or "Samantha"
-    rate = os.getenv("VOXA_TTS_RATE", "172").strip() or "172"
+    voice = req.voice if req.voice in _KOKORO_ALLOWED_VOICES else "af_heart"
     try:
-        subprocess.run(
-            ["say", "-v", voice, "-r", rate, "-o", tmp_path, "--data-format=LEI16@22050", "--", safe_text],
-            check=True,
-            timeout=10,
-            shell=False,
-        )
-        with open(tmp_path, "rb") as f:
-            wav_bytes = f.read()
-        return Response(content=wav_bytes, media_type="audio/wav")
+        import soundfile as sf
+        samples, sr = kokoro.create(safe_text, voice=voice, speed=0.98, lang="en-us")
+        buf = io.BytesIO()
+        sf.write(buf, samples, sr, format="WAV", subtype="PCM_16")
+        return Response(content=buf.getvalue(), media_type="audio/wav")
     except Exception:
-        raise HTTPException(status_code=500, detail="TTS synthesis failed")
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+        raise HTTPException(status_code=500, detail="Kokoro TTS synthesis failed")
 
 
 @app.post("/v1/stt", dependencies=[Depends(require_api_token)])
