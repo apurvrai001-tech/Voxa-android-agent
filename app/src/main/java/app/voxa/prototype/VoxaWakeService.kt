@@ -249,8 +249,8 @@ class VoxaWakeService : Service() {
         runCatching { wakeRecognizer?.destroy() }
         wakeRecognizer = null
         if (running && !capturingCommand && !foregroundBusy) {
-            // Calm 1.2s cooldown avoids rapid mic-on/off thrashing while keeping "Hey Voxa" responsive.
-            handler.postDelayed({ runSingleWakeRecognitionPass() }, 1200)
+            // Calm 2.5s cooldown avoids rapid mic-on/off thrashing and UI stutter.
+            handler.postDelayed({ runSingleWakeRecognitionPass() }, 2500)
         }
     }
 

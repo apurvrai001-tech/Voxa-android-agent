@@ -289,7 +289,6 @@ private fun VoxaApp(
             },
             onListeningChanged = { listening ->
                 voiceListening = listening
-                if (!listening) VoxaWakeService.setForegroundMicBusy(context, false, prefs.wakeWordEnabled)
             }
         )
     }
@@ -333,7 +332,10 @@ private fun VoxaApp(
             voiceError = null
             voicePartial = ""
             VoxaWakeService.setForegroundMicBusy(context, true, prefs.wakeWordEnabled)
-            voiceInput.start()
+            // Brief yield so background SpeechRecognizer finishes unbinding before foreground mic starts.
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                voiceInput.start()
+            }, 180L)
         } else {
             micPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
         }
@@ -408,20 +410,29 @@ private fun VoxaApp(
         if (screen != Screen.Onboarding) RewardLayer(tracker.rewards, onReward = { game = gameStore.load() }, Modifier.statusBarsPadding().padding(top = 56.dp)) // below the HUD, never over it
     }
 
-    if (speakSheet) ModalBottomSheet(onDismissRequest = { voiceInput.stop(); speakSheet = false }, containerColor = Vx.FrostSolid) {
+    if (speakSheet) ModalBottomSheet(
+        onDismissRequest = {
+            voiceInput.stop()
+            speakSheet = false
+            VoxaWakeService.setForegroundMicBusy(context, false, prefs.wakeWordEnabled)
+        },
+        containerColor = Vx.FrostSolid
+    ) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 24.dp, bottom = 28.dp)) {
             Text(if (voiceListening) "Listening…" else "Speak to Voxa", style = MaterialTheme.typography.headlineSmall, color = Vx.Ink, modifier = Modifier.semantics { heading() })
             Spacer(Modifier.height(6.dp))
-            Text(
-                when {
-                    voicePartial.isNotBlank() -> "“$voicePartial”"
-                    voiceListening -> "Speak naturally — ask a question, plan your day, or give a command."
-                    voiceError != null -> voiceError!!
-                    else -> "Tap the button below to speak, or pick a quick starter."
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (voiceError != null && !voiceListening) Color(0xFFB3261E) else Vx.InkSoft
-            )
+            Box(Modifier.fillMaxWidth().heightIn(min = 44.dp), contentAlignment = Alignment.CenterStart) {
+                Text(
+                    when {
+                        voicePartial.isNotBlank() -> "“$voicePartial”"
+                        voiceListening -> "Speak naturally — ask a question, plan your day, or give a command."
+                        voiceError != null -> voiceError!!
+                        else -> "Tap the button below to speak, or pick a quick starter."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (voiceError != null && !voiceListening) Color(0xFFB3261E) else Vx.InkSoft
+                )
+            }
             Spacer(Modifier.height(12.dp))
             Button(
                 onClick = { if (voiceListening) voiceInput.stop() else startVoice() },
